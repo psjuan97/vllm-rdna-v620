@@ -566,7 +566,8 @@ default 512) makes rank 0 write per-layer expert counts of every prefill-sized M
 call to `<dir>/moe_routing_hist.jsonl` (one device sync per call: capture runs
 only). `tools/rdna/prof/moe_placement.py` scores static expert-to-rank placements
 on it.
-Timing: `VLLM_RDNA_PHASE_TIMING=<every N steps>` (+ `VLLM_RDNA_OP_TIMING=1|2`),
+Timing: `VLLM_RDNA_PHASE_TIMING=<every N steps>` (+ `VLLM_RDNA_OP_TIMING=1|2`;
+with pipeline parallelism every stage logs its own `[PHASE]` lines),
 `VLLM_RDNA_SYNC_DEBUG`. PLE sidecar:
 `PLE_OFFLOAD_DEBUG_{HOPS,TRACE,DELAY_MS}`, `PLE_OFFLOAD_FUSED_CHECK`.
 GPU profiling: the launchers set `ROCPROFILER_REGISTER_ENABLED=0`, so the HIP/HSA

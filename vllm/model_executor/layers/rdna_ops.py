@@ -112,6 +112,26 @@ def _ntok(x: torch.Tensor) -> int:
 
 
 # ---------------------------------------------------------------- dense int8 shadow
+def gemv_i8_rows(
+    x2: torch.Tensor,
+    weight_i8: torch.Tensor,
+    scale: torch.Tensor,
+    bias: torch.Tensor | None,
+) -> torch.Tensor:
+    """`gemv_i8_rdna2` over any number of fp16 rows, _DECODE_I8_MAX per launch."""
+    from vllm import _custom_ops as ops
+
+    step = max(_DECODE_I8_MAX, 1)
+    if x2.shape[0] <= step:
+        return ops.gemv_i8_rdna2(x2, weight_i8, scale, bias)
+    return torch.cat(
+        [
+            ops.gemv_i8_rdna2(x2[i : i + step], weight_i8, scale, bias)
+            for i in range(0, x2.shape[0], step)
+        ]
+    )
+
+
 def _rdna_dense_gemm(
     x: torch.Tensor,
     weight: torch.Tensor,

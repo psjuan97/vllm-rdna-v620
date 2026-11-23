@@ -876,6 +876,8 @@ steps:
   - tests/tools/rdna/test_decode_kl.py
   - tools/rdna/port_v031/prefix_probe.py
   - tests/tools/rdna/test_prefix_probe.py
+  - tools/rdna/build_draft_vocab.py
+  - tests/tools/rdna/test_build_draft_vocab.py
   - tools/pre_commit/check_github_actions_pins.py
   - tools/use_existing_torch.py
   - tests/tools/test_dependency_pins.py
@@ -898,6 +900,7 @@ steps:
   - pytest -v -s tools/test_check_trust_remote_code.py
   - pytest -v -s tools/rdna/test_decode_kl.py
   - pytest -v -s tools/rdna/test_prefix_probe.py
+  - pytest -v -s tools/rdna/test_build_draft_vocab.py
   - pytest -v -s tools/test_dependency_pins.py
 
 - label: ":computer: (CPU) Reasoning + Renderers"

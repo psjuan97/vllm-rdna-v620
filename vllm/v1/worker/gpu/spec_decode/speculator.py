@@ -292,6 +292,15 @@ class DraftModelSpeculator(BaseSpeculator):
         )
 
         self.model = self.load_draft_model(target_model, target_attn_layer_names)
+        draft_vocab_path = self.speculative_config.draft_vocab_path
+        if draft_vocab_path is not None:
+            if not hasattr(self.model, "build_draft_vocab"):
+                raise ValueError(
+                    "draft_vocab_path is set but draft model "
+                    f"{type(self.model).__name__} does not implement "
+                    "build_draft_vocab()."
+                )
+            self.model.build_draft_vocab(draft_vocab_path)
         self._validate_local_argmax_reduction()
         if self.use_draft_logits:
             self._init_draft_logits(target_model)

@@ -546,6 +546,13 @@ class SpeculativeConfig:
     for draft token generation. Reduces communication from O(vocab_size) to
     O(2 * tp_size) per token. Only applies to greedy draft selection in
     non-tree speculation."""
+    draft_vocab_path: str | None = None
+    """File of token ids (whitespace-separated). Greedy drafts are taken over
+    these rows of the head only, which shrinks the drafter's head GEMV; the
+    target still verifies over the full vocabulary, so only the acceptance
+    length can change. Implies `use_local_argmax_reduction`. Supported by the
+    Qwen4Exp MTP drafter with the RDNA int8 head shadow;
+    `tools/rdna/build_draft_vocab.py` writes the file."""
 
     # Ngram proposer configuration
     prompt_lookup_max: int | None = Field(default=None, ge=1)
@@ -734,6 +741,7 @@ class SpeculativeConfig:
             "disable_lookahead_block_hashes",
             "draft_lm_head_quantization",
             "use_local_argmax_reduction",
+            "draft_vocab_path",
             "prompt_lookup_max",
             "prompt_lookup_min",
             "parallel_drafting",
@@ -1668,6 +1676,11 @@ class SpeculativeConfig:
                 "Expected num_speculative_tokens to be greater "
                 f"than zero ({self.num_speculative_tokens})."
             )
+
+        if self.draft_vocab_path is not None:
+            if self.draft_sample_method == "probabilistic":
+                raise ValueError("draft_vocab_path needs draft_sample_method='greedy'.")
+            self.use_local_argmax_reduction = True
 
         if self.rejection_sample_method == "synthetic":
             # Consolidate to per-position rates

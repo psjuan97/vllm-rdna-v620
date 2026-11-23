@@ -25,10 +25,12 @@ from transformers import Qwen4ExpTextConfig
 from vllm.compilation.decorators import support_torch_compile
 from vllm.config import VllmConfig, replace, set_current_vllm_config
 from vllm.distributed import get_pp_group
+from vllm.logger import init_logger
 from vllm.model_executor.layers.layernorm import GemmaRMSNorm
 from vllm.model_executor.layers.linear import ColumnParallelLinear
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
 from vllm.model_executor.layers.quantization.exl3_ple import exl3_side_weights
+from vllm.model_executor.layers.rdna_ops import gemv_i8_rows
 from vllm.model_executor.layers.vocab_parallel_embedding import (
     ParallelLMHead,
     VocabParallelEmbedding,
@@ -63,6 +65,8 @@ from .model import (
     Qwen4ExpMixtureOfExperts,
     Qwen4ExpSparseMoeBlock,
 )
+
+logger = init_logger(__name__)
 
 
 def _remap_ignored_layers(
@@ -425,6 +429,7 @@ class Qwen4ExpMultiTokenPredictor(nn.Module):
 class Qwen4ExpMTP(
     nn.Module, SupportsHCSP, SupportsPP, Qwen4ExpMixtureOfExperts, LocalArgmaxMixin
 ):
+    draft_vocab_ids: torch.Tensor | None = None
     packed_modules_mapping = {
         "qkv_proj": ["q_proj", "k_proj", "v_proj"],
         "gate_up_proj": ["gate_proj", "up_proj"],
@@ -503,6 +508,52 @@ class Qwen4ExpMTP(
         self, hidden_states: torch.Tensor, spec_step_idx: int = 0
     ) -> torch.Tensor | None:
         return self.logits_processor(self.lm_head, hidden_states)
+
+    @torch.no_grad()
+    def build_draft_vocab(self, path: str) -> None:
+        """Restrict greedy drafts to the token ids listed in ``path``.
+
+        Copies those rows of the shared lm_head's int8 shadow once, before
+        memory profiling, so `get_top_tokens` reads a fraction of the head.
+        The target verifies with its full head, so outputs do not change.
+
+        Raises:
+            ValueError: The head has no int8 shadow or is vocab-sharded, the
+                model is not fp16, or an id is outside the vocabulary.
+
+        """
+        head = self.lm_head
+        if getattr(head, "weight_i8", None) is None:
+            raise ValueError(
+                "draft_vocab_path needs the int8 shadow of the drafter's "
+                "lm_head (VLLM_RDNA_DENSE_INT8=1 on gfx10x)."
+            )
+        if head.tp_size != 1:
+            raise ValueError(
+                "draft_vocab_path needs an unsharded drafter lm_head (tensor "
+                f"parallel size 1 on the drafter's stage, got {head.tp_size})."
+            )
+        if self.vllm_config.model_config.dtype != torch.float16:
+            raise ValueError("draft_vocab_path needs --dtype float16.")
+        with open(path) as fh:
+            ids = sorted({int(t) for t in fh.read().split()})
+        vocab_size = self.config.vocab_size
+        if not ids or ids[0] < 0 or ids[-1] >= vocab_size:
+            raise ValueError(f"{path}: token ids must lie in [0, {vocab_size}).")
+        index = torch.tensor(ids, dtype=torch.long, device=head.weight_i8.device)
+        self.draft_vocab_ids = index
+        self.draft_vocab_w8 = head.weight_i8.index_select(0, index)
+        self.draft_vocab_scale = head.weight_i8_scale.index_select(0, index)
+        logger.info(
+            "Greedy drafts over %d of %d tokens (%s)", len(ids), vocab_size, path
+        )
+
+    def get_top_tokens(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        if self.draft_vocab_ids is None:
+            return super().get_top_tokens(hidden_states)
+        x = hidden_states.reshape(-1, hidden_states.size(-1)).contiguous()
+        logits = gemv_i8_rows(x, self.draft_vocab_w8, self.draft_vocab_scale, None)
+        return self.draft_vocab_ids[logits.argmax(dim=-1)]
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         # exllamav3 ships the drafter's mixer outside the model index.

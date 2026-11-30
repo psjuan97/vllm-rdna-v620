@@ -952,6 +952,22 @@ class Platform:
         vllm_config: "VllmConfig",
         backend_cls: "type[AttentionBackend]",
     ) -> None:
+        """Hetero PP wrapper: size pages with this stage's TP (see hetero_pp.local_tp_view)."""
+        import os
+
+        from vllm.distributed import hetero_pp
+
+        if hetero_pp.enabled() and os.environ.get("VLLM_HETERO_STAGE_PAGES", "0") == "1":
+            with hetero_pp.local_tp_view(vllm_config.parallel_config):
+                return cls._align_hybrid_block_size_impl(vllm_config, backend_cls)
+        return cls._align_hybrid_block_size_impl(vllm_config, backend_cls)
+
+    @classmethod
+    def _align_hybrid_block_size_impl(
+        cls,
+        vllm_config: "VllmConfig",
+        backend_cls: "type[AttentionBackend]",
+    ) -> None:
         """For hybrid attention/mamba models, ensure that the attention page
         size is >= the mamba page size, and pad the mamba page size to match.
         """

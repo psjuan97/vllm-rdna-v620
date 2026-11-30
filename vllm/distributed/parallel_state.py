@@ -2122,6 +2122,13 @@ def initialize_model_parallel(
     from vllm.config import get_current_vllm_config
 
     config = get_current_vllm_config()
+
+    from vllm.distributed import hetero_pp
+
+    if hetero_pp.enabled():
+        # Heterogeneous TP per pipeline stage (VLLM_HETERO_STAGE_TP, see hetero_pp.py).
+        _initialize_hetero_model_parallel(config, backend)
+        return
     data_parallel_size = config.parallel_config.data_parallel_size
     enable_elastic_ep = config.parallel_config.enable_elastic_ep
     parallel_config = config.parallel_config
@@ -2407,6 +2414,44 @@ def initialize_model_parallel(
     )
 
 
+
+def _initialize_hetero_model_parallel(config, backend: str | None) -> None:
+    """Model-parallel groups for VLLM_HETERO_STAGE_TP (different TP size per pipeline stage)."""
+    from vllm.distributed import hetero_pp
+
+    global _TP, _ETP, _DCP, _PCP, _PP, _DP, _EP, _EPLB
+    assert torch.distributed.get_world_size() == hetero_pp.world_size(), (
+        f"VLLM_HETERO_STAGE_TP={hetero_pp.stage_tp_sizes()} needs world size "
+        f"{hetero_pp.world_size()}, got {torch.distributed.get_world_size()}"
+    )
+    hb = backend or torch.distributed.get_backend(get_world_group().device_group)
+    is_moe = config.model_config is None or config.model_config.is_moe
+    groups = hetero_pp.build_groups(
+        init_model_parallel_group,
+        get_world_group().local_rank,
+        hb,
+        is_moe,
+        config.parallel_config.enable_eplb,
+    )
+    _TP = groups["tp"]
+    _ETP = _TP
+    _DCP = groups["dcp"]
+    _PCP = groups["pcp"]
+    _PP = groups["pp"]
+    _DP = groups["dp"]
+    _EP = groups["ep"]
+    _EPLB = groups["eplb"]
+    logger.info(
+        "hetero PP: rank %d -> stage %d of %s, TP rank %d of %d, EP %s",
+        torch.distributed.get_rank(),
+        _PP.stage,
+        hetero_pp.stages(),
+        _TP.rank_in_group,
+        _TP.world_size,
+        "N/A" if _EP is None else f"{_EP.rank_in_group}/{_EP.world_size}",
+    )
+
+
 def ensure_model_parallel_initialized(
     tensor_model_parallel_size: int,
     pipeline_model_parallel_size: int,
@@ -2432,6 +2477,11 @@ def ensure_model_parallel_initialized(
             backend,
         )
         return
+
+    from vllm.distributed import hetero_pp
+
+    if hetero_pp.enabled():
+        return  # per-stage TP sizes differ from the global config by design
 
     assert get_tensor_model_parallel_world_size() == tensor_model_parallel_size, (
         "tensor parallel group already initialized, but of unexpected size. "

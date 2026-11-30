@@ -465,8 +465,10 @@ class DefaultModelLoader(BaseModelLoader):
             get_tensor_model_parallel_rank,
         )
 
+        from vllm.distributed import hetero_pp
+
         dp_size = parallel_config.data_parallel_size
-        tp_size = parallel_config.tensor_parallel_size
+        tp_size = hetero_pp.local_tp_size(parallel_config)
         pcp_size = parallel_config.prefill_context_parallel_size
         dp_rank = get_dp_group().rank_in_group if dp_size > 1 else 0
         tp_rank = get_tensor_model_parallel_rank() if tp_size > 1 else 0

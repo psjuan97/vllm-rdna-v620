@@ -3,6 +3,7 @@
 """KV cache planning: grouping, sizing, and memory-fit logic."""
 
 import math
+import os
 from collections import defaultdict
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import replace
@@ -1741,7 +1742,38 @@ def get_kv_cache_configs(
     for cfg in kv_cache_configs:
         cfg.needs_kv_cache_zeroing = needs_kv_cache_zeroing
 
+    if os.environ.get("VLLM_KV_PLAN_LOG", "0") == "1":
+        _log_kv_plan(builder, vllm_config, global_kv_cache_groups,
+                     projected_groups_per_worker, available_memory, kv_cache_configs)
     return kv_cache_configs
+
+
+def _spec_desc(spec) -> str:
+    inner = getattr(spec, "kv_cache_specs", None)
+    if inner:
+        kinds: dict[str, list[int]] = {}
+        for s in inner.values():
+            kinds.setdefault(
+                f"{type(s).__name__}(bs={s.block_size},page={s.page_size_bytes},"
+                f"real={getattr(s, 'real_page_size_bytes', s.page_size_bytes)})", []).append(1)
+        return f"{type(spec).__name__}[" + "; ".join(f"{k} x{len(v)}" for k, v in kinds.items()) + "]"
+    real = getattr(spec, "real_page_size_bytes", spec.page_size_bytes)
+    return (f"{type(spec).__name__}(bs={spec.block_size},page={spec.page_size_bytes},real={real},"
+            f"heads={getattr(spec, 'num_kv_heads', '-')})")
+
+
+def _log_kv_plan(builder, vllm_config, global_groups, projected, available, configs) -> None:
+    for gi, g in enumerate(global_groups):
+        logger.info("kvplan global group %d: %d layers, %s", gi, len(g.layer_names), _spec_desc(g.kv_cache_spec))
+    for wi, (groups, avail, cfg) in enumerate(zip(projected, available, configs)):
+        bpb = _pool_bytes_per_block_from_builder(builder, vllm_config, groups) if groups else 0
+        logger.info("kvplan worker %d: available %.3f GiB, bytes/block %d, own blocks %d, final num_blocks %d, "
+                    "tensors %d (total %.3f GiB)", wi, avail / 2**30, bpb, (avail // bpb) if bpb else -1,
+                    cfg.num_blocks, len(cfg.kv_cache_tensors),
+                    sum(t.size for t in cfg.kv_cache_tensors) / 2**30)
+        for gi, g in enumerate(groups):
+            logger.info("kvplan worker %d group %d: %d layers, %s", wi, gi, len(g.layer_names),
+                        _spec_desc(g.kv_cache_spec))
 
 
 def get_global_kv_cache_groups(
@@ -1755,6 +1787,9 @@ def get_global_kv_cache_groups(
     # different layer names, and different TP ranks of the same PP stage should
     # have the same KV cache spec.
     merged_kv_cache_specs: dict[str, KVCacheSpec] = {}
+    hetero_real_specs: dict[str, KVCacheSpec] = {}
+    if _hetero_stage_pages():
+        kv_cache_specs, hetero_real_specs = _hetero_normalize_specs(kv_cache_specs)
     for kv_cache_spec_one_worker in kv_cache_specs:
         for layer_name, layer_spec in kv_cache_spec_one_worker.items():
             if layer_name not in merged_kv_cache_specs:
@@ -1792,6 +1827,10 @@ def get_global_kv_cache_groups(
         for group in global_kv_cache_groups:
             group.is_eagle_group = not draft_layer_names.isdisjoint(group.layer_names)
         _warn_if_unannotated_eagle_mamba(spec_config, global_kv_cache_groups)
+    if hetero_real_specs:
+        global_kv_cache_groups = _hetero_restore_real_specs(
+            global_kv_cache_groups, hetero_real_specs, kv_cache_specs
+        )
     return global_kv_cache_groups
 
 
@@ -1936,3 +1975,91 @@ def finalize_extensible_kv_cache(
     if scheduler_kv_cache_config.kv_cache_groups:
         update_kv_cache_capacity(vllm_config, scheduler_kv_cache_config)
     return num_blocks
+
+
+# ---------------------------------------------------------------------------
+# Hetero PP (VLLM_HETERO_STAGE_TP + VLLM_HETERO_STAGE_PAGES=1): stages with a larger TP size hold smaller,
+# TP-sharded pages. Group the layers as if every stage had the reference (smallest) TP size, so the group
+# structure matches homogeneous PP, then give each layer back its real spec; per-worker projection keeps the
+# per-layer specs of UniformTypeKVCacheSpecs, so each worker sizes its blocks with its own pages.
+# ---------------------------------------------------------------------------
+def _hetero_stage_pages() -> bool:
+    from vllm.distributed import hetero_pp
+
+    return hetero_pp.enabled() and os.environ.get("VLLM_HETERO_STAGE_PAGES", "0") == "1"
+
+
+def _hetero_kind(spec: KVCacheSpec, tp: int):
+    """Key that is equal for the same layer kind at any TP size (sharded dims scaled back to the full model)."""
+    name = type(spec).__name__
+    if isinstance(spec, MambaSpec):
+        # The sharded dim is not always the first one (conv states may be stored transposed), so key on the
+        # element count of each state scaled back to the full model, plus its rank.
+        scale = 1 if spec.tp_replicated else tp
+        sizes = tuple((len(s), math.prod(s) * scale) for s in spec.shapes)
+        return (name, str(spec.mamba_type), tuple(str(d) for d in spec.dtypes), spec.block_size,
+                spec.tp_replicated, sizes, getattr(spec, "is_draft", None))
+    if isinstance(spec, AttentionSpec) and type(spec) is FullAttentionSpec:
+        return (name, spec.block_size, spec.num_kv_heads * tp, spec.head_size, spec.head_size_v,
+                str(spec.dtype), str(spec.kv_quant_mode), getattr(spec, "is_draft", None))
+    return None  # other kinds (indexer ring, compressed keys, ...) are not TP-sharded here: left as they are
+
+
+def _hetero_normalize_specs(kv_cache_specs):
+    from vllm.distributed import hetero_pp
+
+    sizes = hetero_pp.stage_tp_sizes()
+    ref_tp = min(sizes)
+    stage_of_rank = {r: si for si, ranks in enumerate(hetero_pp.stages()) for r in ranks}
+    ref: dict = {}
+    for rank, worker in enumerate(kv_cache_specs):
+        if sizes[stage_of_rank[rank]] != ref_tp:
+            continue
+        for spec in worker.values():
+            k = _hetero_kind(spec, ref_tp)
+            if k is not None:
+                ref.setdefault(k, set()).add(spec)
+    ambiguous = {k for k, v in ref.items() if len(v) > 1}
+    normalized, real = [], {}
+    n_norm = 0
+    for rank, worker in enumerate(kv_cache_specs):
+        tp = sizes[stage_of_rank[rank]]
+        if tp == ref_tp:
+            normalized.append(worker)
+            continue
+        out = {}
+        for name, spec in worker.items():
+            k = _hetero_kind(spec, tp)
+            if k is not None and k in ref and k not in ambiguous:
+                out[name] = next(iter(ref[k]))
+                real[name] = spec
+                n_norm += 1
+            else:
+                out[name] = spec
+        normalized.append(out)
+    logger.info("hetero kv: grouping %d layer specs of TP>%d stages as their TP=%d equivalents (%d kinds, %d "
+                "ambiguous left as is)", n_norm, ref_tp, ref_tp, len(ref), len(ambiguous))
+    return normalized, real
+
+
+def _hetero_restore_real_specs(groups, real, normalized_workers):
+    norm_of = {name: spec for w in normalized_workers for name, spec in w.items()}
+    out = []
+    for g in groups:
+        spec = g.kv_cache_spec
+        touched = [n for n in g.layer_names if n in real]
+        if not touched:
+            out.append(g)
+            continue
+        if not isinstance(spec, UniformTypeKVCacheSpecs):
+            raise RuntimeError(f"hetero kv: group of {type(spec).__name__} holds TP-sharded layers; cannot restore "
+                               "per-stage specs (set VLLM_HETERO_STAGE_PAGES=0)")
+        specs = dict(spec.kv_cache_specs)
+        for n in touched:
+            if specs[n] != norm_of[n]:
+                raise RuntimeError(f"hetero kv: grouping changed the spec of {n}; per-stage restore unsafe "
+                                   "(set VLLM_HETERO_STAGE_PAGES=0)")
+            specs[n] = real[n]
+        out.append(replace(g, kv_cache_spec=UniformTypeKVCacheSpecs(block_size=spec.block_size,
+                                                                     kv_cache_specs=specs)))
+    return out

@@ -156,6 +156,9 @@ def _init_offload_distributed() -> None:
     # world, regardless of any DP environment variables inherited from the GPU
     # worker. The real DP/TP configuration is used later for model construction,
     # registration, and request routing.
+    from vllm.distributed import hetero_pp
+
+    hetero_pp.opt_out_process()
     offload_config = VllmConfig()
     offload_parallel_config = offload_config.parallel_config
     offload_parallel_config.data_parallel_size = 1
@@ -1448,8 +1451,10 @@ class PleOffloadRunner:
                 sorted(item.gpu_output_buffers),
             )
 
+        from vllm.distributed import hetero_pp
+
         dp_size = self.vllm_config.parallel_config.data_parallel_size
-        tp_size = self.vllm_config.parallel_config.tensor_parallel_size
+        tp_size = hetero_pp.first_stage_tp_size(self.vllm_config.parallel_config)
         if num_workers != dp_size * tp_size:
             raise RuntimeError(
                 f"Expected {dp_size * tp_size} registrations for DP={dp_size}, "

@@ -161,7 +161,9 @@ class MultiprocExecutor(Executor):
         self.failure_callback: FailureCallback | None = None
 
         tp_size, pp_size, pcp_size = self._get_parallel_sizes()
-        assert self.world_size == tp_size * pp_size * pcp_size, (
+        from vllm.distributed import hetero_pp
+
+        assert hetero_pp.enabled() or self.world_size == tp_size * pp_size * pcp_size, (
             f"world_size ({self.world_size}) must be equal to the "
             f"tensor_parallel_size ({tp_size}) x pipeline"
             f"_parallel_size ({pp_size}) x prefill_context"
@@ -698,6 +700,11 @@ class MultiprocExecutor(Executor):
         # 16-23, PP rank 2
         # 24-31, PP rank 3
         # so world_size - tp_size = 32 - 8 = 24 should be PP rank = -1 (i.e. 3)
+        from vllm.distributed import hetero_pp
+
+        if hetero_pp.enabled():
+            # leader (TP rank 0) of the last stage
+            return hetero_pp.stages()[-1][0]
         return (
             self.world_size
             - self.parallel_config.tensor_parallel_size

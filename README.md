@@ -2,6 +2,8 @@
 
 # vLLM on AMD RDNA2 (gfx1030)
 
+> **Fork para 3× Radeon PRO V620 (Qwen3.8 Flash-Next):** ver [V620.md](V620.md): mejoras, ganancias medidas y ramas.
+
 💬 [Discord](https://discord.gg/n4VYYE9vAZ) · [gfx1030 wiki](https://blivioniag.github.io/gfx1030-wiki/) · [Recipes](docs/rdna/serving.md) · [Tuning](docs/rdna2/tuning.md)
 
 This is [`opengfx1030/vllm-rdna`](https://github.com/opengfx1030/vllm-rdna). The default branch, **`rdna_extras`**, is upstream vLLM **v0.34.0** plus the RDNA port. Serve from this checkout with [`tools/rdna/serve_rdna.sh`](tools/rdna/serve_rdna.sh) and a recipe. The logo section further down is upstream's README.

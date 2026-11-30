@@ -369,8 +369,10 @@ class Worker(WorkerBase):
         ipc_addr = self.parallel_config._ple_offload_ipc_path
         if not ipc_addr:
             raise RuntimeError("PLE offload IPC address was not initialized")
+        from vllm.distributed import hetero_pp
+
         dp_size = self.parallel_config.data_parallel_size
-        tp_size = self.parallel_config.tensor_parallel_size
+        tp_size = hetero_pp.first_stage_tp_size(self.parallel_config)
         num_workers = dp_size * tp_size
         logger.info(
             "PleOffload: spawning worker "
@@ -1018,7 +1020,12 @@ class Worker(WorkerBase):
         return {(pp_rank, tp_rank): metadata}
 
     def get_kv_cache_spec(self) -> dict[str, KVCacheSpec]:
-        return self.model_runner.get_kv_cache_spec()
+        specs = self.model_runner.get_kv_cache_spec()
+        from vllm.distributed import hetero_pp
+
+        if hetero_pp.enabled():
+            specs = hetero_pp.adjust_kv_cache_specs(specs, self.vllm_config)
+        return specs
 
     def update_max_model_len(self, max_model_len: int) -> None:
         """Update max_model_len after auto-fit to GPU memory.

@@ -107,8 +107,16 @@ def config_refusal(vllm_config) -> str | None:
     if not is_qwen4exp(vllm_config):
         archs = getattr(vllm_config.model_config, "architectures", None)
         return f"on gfx10x supports Qwen4Exp only, not {archs}"
-    if vllm_config.parallel_config.pipeline_parallel_size > 1:
-        return "does not support pipeline parallelism (PP > 1)"
+    if (
+        vllm_config.parallel_config.pipeline_parallel_size > 1
+        and os.environ.get("VLLM_RDNA_MONO_ALLOW_PP", "0") != "1"
+    ):
+        # VLLM_RDNA_MONO_ALLOW_PP=1 lets the per-layer parts (GDN, QSA) run on
+        # each stage's own layers under PP; unvalidated outside Flash-Next PP3.
+        return (
+            "does not support pipeline parallelism (PP > 1); "
+            "VLLM_RDNA_MONO_ALLOW_PP=1 overrides"
+        )
     cache_dtype = getattr(
         getattr(vllm_config, "cache_config", None), "cache_dtype", None
     )

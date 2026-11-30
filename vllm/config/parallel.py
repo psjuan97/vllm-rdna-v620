@@ -1067,6 +1067,24 @@ class ParallelConfig:
             * self.prefill_context_parallel_size
         )
 
+        _hetero = os.environ.get("VLLM_HETERO_STAGE_TP", "").strip()
+        if _hetero:
+            # Heterogeneous TP per pipeline stage (vllm/distributed/hetero_pp.py).
+            _sizes = [int(x) for x in _hetero.split(",") if x.strip()]
+            # Only the serving config (PP == number of stages) is rewritten; default instances built while
+            # parsing CLI args keep their plain world size. A mismatched serving config fails later, when
+            # hetero_pp builds the groups and checks the world size.
+            if self.pipeline_parallel_size == len(_sizes):
+                if (
+                    self.tensor_parallel_size != 1
+                    or self.prefill_context_parallel_size != 1
+                    or self.data_parallel_size != 1
+                ):
+                    raise ValueError(
+                        f"VLLM_HETERO_STAGE_TP={_hetero} needs --tensor-parallel-size 1, no PCP and no DP"
+                    )
+                self.world_size = sum(_sizes)
+
         if self.distributed_executor_backend == "external_launcher":
             logger.info("Using external launcher for distributed inference.")
             self.world_size *= self.data_parallel_size

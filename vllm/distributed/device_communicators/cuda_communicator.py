@@ -220,6 +220,23 @@ class CudaCommunicator(DeviceCommunicatorBase):
                         "rdna_ar: init failed (%s); using stock all-reduce", e
                     )
                     self.rdna_ar_comm = None
+        self.host_ar_comm = None
+        if (
+            current_platform.is_rocm()
+            and self.world_size == 2
+            and os.getenv("VLLM_HOST_AR", "0") == "1"
+        ):
+            from vllm.distributed.device_communicators.host_all_reduce import (
+                HostMemAllReduce,
+            )
+
+            try:
+                self.host_ar_comm = HostMemAllReduce(
+                    group=self.cpu_group, device=self.device
+                )
+            except Exception as e:  # noqa: BLE001
+                logger.warning("host_ar: init failed (%s); using stock all-reduce", e)
+                self.host_ar_comm = None
         if (
             use_custom_allreduce
             and self.world_size > 1
@@ -417,6 +434,9 @@ class CudaCommunicator(DeviceCommunicatorBase):
         )
 
     def all_reduce(self, input_):
+        host_ar_comm = self.host_ar_comm
+        if host_ar_comm is not None and host_ar_comm.should_use(input_):
+            return host_ar_comm.all_reduce(input_)
         # Opt-in gfx10x oneshot. Only constructed when VLLM_RDNA_AR=1, so
         # this is a no-op on the default CUSTOM / RCCL path.
         rdna_ar_comm = self.rdna_ar_comm
